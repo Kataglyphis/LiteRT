@@ -72,6 +72,7 @@ LiteRtCompiledModelSetSchedulingInfo
 LiteRtCompiledModelStartMetricsCollection
 LiteRtCompiledModelStopMetricsCollection
 LiteRtCompiledModelUnregisterTensorBuffer
+LiteRtCopyTensorBuffer
 LiteRtCreateAccelerator
 LiteRtCreateCompiledModel
 LiteRtCreateEnvironment
@@ -413,6 +414,7 @@ LiteRtPushOp
 LiteRtRegisterAccelerator
 LiteRtRegisterNpuAccelerator
 LiteRtRegisterTensorBufferHandlers
+LiteRtRegisterTensorBufferHandlersFromDef
 LiteRtResetProfiler
 LiteRtRunCompiledModel
 LiteRtRunCompiledModelAsync
