@@ -40,10 +40,13 @@
 
 #if LITERT_HAS_WEBGPU_SUPPORT
 #include "ml_drift/webgpu/environment.h"  // from @ml_drift
+#include "ml_drift/webgpu/webgpu_headers.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/buffer_handler_webgpu.h"
 #endif  // LITERT_HAS_WEBGPU_SUPPORT
 
 #if LITERT_HAS_VULKAN_SUPPORT
+#include <memory>
+
 #include "ml_drift/syrtis/environment.h"  // from @ml_drift
 #include "ml_drift/syrtis/vulkan_wrapper.h"  // from @ml_drift
 #include "ml_drift_delegate/delegate/buffer_handler_vulkan.h"
@@ -778,6 +781,136 @@ TEST(TensorBuffer, WebGpu) {
   LiteRtDestroyTensorBuffer(tensor_buffer);
   LiteRtDestroyEnvironment(env);
 }
+
+TEST(TensorBuffer, WebGpuCopyMemory) {
+#if defined(MEMORY_SANITIZER) || defined(THREAD_SANITIZER)
+  GTEST_SKIP() << "GPU tests are not supported In msan or tsan";
+#endif
+
+  ml_drift::webgpu::Environment wgpu_env;
+  LITERT_ASSERT_OK(wgpu_env.Initialize());
+  void* device = wgpu_env.device().Get();
+  void* queue = wgpu_env.queue().Get();
+
+  struct ScopedWebGpuMem {
+    HwMemoryInfoPtr ptr = nullptr;
+    ~ScopedWebGpuMem() {
+      if (ptr != nullptr) {
+        EXPECT_EQ(LiteRtDestroyWebGpuMemory(ptr), kLiteRtStatusOk);
+      }
+    }
+  };
+
+  auto verify_copy = [&](LiteRtTensorBufferType buf_type,
+                         const LiteRtRankedTensorType& type,
+                         const std::vector<float>& values) {
+    const size_t bytes = values.size() * sizeof(float);
+    ScopedWebGpuMem src;
+    ScopedWebGpuMem dst;
+    ASSERT_EQ(LiteRtCreateWebGpuMemory(device, queue, &type, buf_type, bytes,
+                                       bytes, &src.ptr),
+              kLiteRtStatusOk);
+    ASSERT_EQ(LiteRtCreateWebGpuMemory(device, queue, &type, buf_type, bytes,
+                                       bytes, &dst.ptr),
+              kLiteRtStatusOk);
+
+    void* mapped = nullptr;
+    ASSERT_EQ(LiteRtLockWebGpuMemory(src.ptr, kLiteRtTensorBufferLockModeWrite,
+                                     &mapped),
+              kLiteRtStatusOk);
+    std::memcpy(mapped, values.data(), bytes);
+    ASSERT_EQ(LiteRtUnlockWebGpuMemory(src.ptr), kLiteRtStatusOk);
+
+    ASSERT_EQ(LiteRtCopyWebGpuMemory(dst.ptr, src.ptr), kLiteRtStatusOk);
+
+    mapped = nullptr;
+    ASSERT_EQ(LiteRtLockWebGpuMemory(dst.ptr, kLiteRtTensorBufferLockModeRead,
+                                     &mapped),
+              kLiteRtStatusOk);
+    EXPECT_EQ(std::memcmp(mapped, values.data(), bytes), 0);
+    ASSERT_EQ(LiteRtUnlockWebGpuMemory(dst.ptr), kLiteRtStatusOk);
+  };
+
+  const std::vector<float> vals4 = {10.0f, 20.0f, 30.0f, 40.0f};
+  verify_copy(kLiteRtTensorBufferTypeWebGpuBuffer, kTensorType, vals4);
+  verify_copy(kLiteRtTensorBufferTypeWebGpuBufferFp16, kTensorType, vals4);
+  verify_copy(kLiteRtTensorBufferTypeWebGpuBufferPacked, kTensorType, vals4);
+
+  constexpr int32_t kTexDims[] = {1, 2, 2, 4};
+  const LiteRtRankedTensorType tex_type = {kLiteRtElementTypeFloat32,
+                                           litert::BuildLayout(kTexDims)};
+  std::vector<float> vals16(16);
+  for (int i = 0; i < 16; ++i) {
+    vals16[i] = static_cast<float>(i + 1) * 0.5f;
+  }
+  verify_copy(kLiteRtTensorBufferTypeWebGpuTexture, tex_type, vals16);
+  verify_copy(kLiteRtTensorBufferTypeWebGpuTextureFp16, tex_type, vals16);
+
+  // Strided tensor rejected as Unsupported.
+  LiteRtRankedTensorType strided_type = kTensorType;
+  strided_type.layout.has_strides = true;
+  strided_type.layout.strides[0] = 1;
+  ScopedWebGpuMem strided_src;
+  ScopedWebGpuMem strided_dst;
+  ASSERT_EQ(LiteRtCreateWebGpuMemory(device, queue, &strided_type,
+                                     kLiteRtTensorBufferTypeWebGpuBuffer,
+                                     sizeof(kTensorData), sizeof(kTensorData),
+                                     &strided_src.ptr),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateWebGpuMemory(device, queue, &strided_type,
+                                     kLiteRtTensorBufferTypeWebGpuBuffer,
+                                     sizeof(kTensorData), sizeof(kTensorData),
+                                     &strided_dst.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyWebGpuMemory(strided_dst.ptr, strided_src.ptr),
+            kLiteRtStatusErrorUnsupported);
+
+  // Missing CopySrc/CopyDst usage on imported buffers returns Unsupported.
+  wgpu::BufferDescriptor no_copy_src_desc = {};
+  no_copy_src_desc.size = 64;
+  no_copy_src_desc.usage =
+      wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+  wgpu::Buffer raw_no_copy_src =
+      wgpu_env.device().CreateBuffer(&no_copy_src_desc);
+  wgpu::BufferDescriptor no_copy_dst_desc = {};
+  no_copy_dst_desc.size = 64;
+  no_copy_dst_desc.usage =
+      wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopySrc;
+  wgpu::Buffer raw_no_copy_dst =
+      wgpu_env.device().CreateBuffer(&no_copy_dst_desc);
+  ScopedWebGpuMem imp_src;
+  ScopedWebGpuMem imp_dst;
+  ASSERT_EQ(LiteRtImportWebGpuMemory(device, queue, &kTensorType,
+                                     kLiteRtTensorBufferTypeWebGpuBufferPacked,
+                                     raw_no_copy_src.Get(), 64,
+                                     sizeof(kTensorData), &imp_src.ptr),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtImportWebGpuMemory(device, queue, &kTensorType,
+                                     kLiteRtTensorBufferTypeWebGpuBufferPacked,
+                                     raw_no_copy_dst.Get(), 64,
+                                     sizeof(kTensorData), &imp_dst.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyWebGpuMemory(imp_dst.ptr, imp_src.ptr),
+            kLiteRtStatusErrorUnsupported);
+
+  // Cross-device copy returns Unsupported.
+  ml_drift::webgpu::Environment other_wgpu_env;
+  LITERT_ASSERT_OK(other_wgpu_env.Initialize());
+  ScopedWebGpuMem dev1_buf;
+  ScopedWebGpuMem dev2_buf;
+  ASSERT_EQ(LiteRtCreateWebGpuMemory(device, queue, &kTensorType,
+                                     kLiteRtTensorBufferTypeWebGpuBuffer,
+                                     sizeof(kTensorData), sizeof(kTensorData),
+                                     &dev1_buf.ptr),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateWebGpuMemory(
+                other_wgpu_env.device().Get(), other_wgpu_env.queue().Get(),
+                &kTensorType, kLiteRtTensorBufferTypeWebGpuBuffer,
+                sizeof(kTensorData), sizeof(kTensorData), &dev2_buf.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyWebGpuMemory(dev2_buf.ptr, dev1_buf.ptr),
+            kLiteRtStatusErrorUnsupported);
+}
 #endif  // LITERT_HAS_WEBGPU_SUPPORT
 
 #if LITERT_HAS_VULKAN_SUPPORT
@@ -873,6 +1006,148 @@ TEST(TensorBuffer, Vulkan) {
 
   LiteRtDestroyTensorBuffer(tensor_buffer);
   LiteRtDestroyEnvironment(env);
+}
+
+TEST(TensorBuffer, VulkanCopyMemory) {
+#if defined(MEMORY_SANITIZER) || defined(THREAD_SANITIZER)
+  GTEST_SKIP() << "GPU tests are not supported In msan or tsan";
+#endif
+
+  std::unique_ptr<litert::ml_drift::SharedVulkanEnv> vk_env =
+      litert::ml_drift::SharedVulkanEnv::Create();
+  ASSERT_NE(vk_env, nullptr);
+
+  struct ScopedVulkanMem {
+    HwMemoryInfoPtr ptr = nullptr;
+    ~ScopedVulkanMem() {
+      if (ptr != nullptr) {
+        EXPECT_EQ(LiteRtDestroyVulkanMemory(ptr), kLiteRtStatusOk);
+      }
+    }
+  };
+
+  auto verify_copy = [&](LiteRtTensorBufferType buf_type,
+                         const LiteRtRankedTensorType& type,
+                         const std::vector<float>& values,
+                         bool submit_upload_before_copy) {
+    const size_t bytes = values.size() * sizeof(float);
+    ScopedVulkanMem src;
+    ScopedVulkanMem dst;
+    ASSERT_EQ(LiteRtCreateVulkanMemory(vk_env.get(), /*queue_id=*/nullptr,
+                                       &type, buf_type, bytes, bytes, &src.ptr),
+              kLiteRtStatusOk);
+    ASSERT_EQ(LiteRtCreateVulkanMemory(vk_env.get(), /*queue_id=*/nullptr,
+                                       &type, buf_type, bytes, bytes, &dst.ptr),
+              kLiteRtStatusOk);
+
+    void* mapped = nullptr;
+    ASSERT_EQ(LiteRtLockVulkanMemory(src.ptr, kLiteRtTensorBufferLockModeWrite,
+                                     &mapped),
+              kLiteRtStatusOk);
+    std::memcpy(mapped, values.data(), bytes);
+    ASSERT_EQ(LiteRtUnlockVulkanMemory(src.ptr), kLiteRtStatusOk);
+    if (submit_upload_before_copy) {
+      LITERT_ASSERT_OK(
+          vk_env->SubmitCommandBuffer(/*wait_for_completion=*/true));
+    }
+
+    ASSERT_EQ(LiteRtCopyVulkanMemory(dst.ptr, src.ptr), kLiteRtStatusOk);
+
+    mapped = nullptr;
+    ASSERT_EQ(LiteRtLockVulkanMemory(dst.ptr, kLiteRtTensorBufferLockModeRead,
+                                     &mapped),
+              kLiteRtStatusOk);
+    EXPECT_EQ(std::memcmp(mapped, values.data(), bytes), 0);
+    ASSERT_EQ(LiteRtUnlockVulkanMemory(dst.ptr), kLiteRtStatusOk);
+  };
+
+  const std::vector<float> vals4 = {10.0f, 20.0f, 30.0f, 40.0f};
+  verify_copy(kLiteRtTensorBufferTypeVulkanBuffer, kTensorType, vals4,
+              /*submit_upload_before_copy=*/true);
+  verify_copy(kLiteRtTensorBufferTypeVulkanBufferFp16, kTensorType, vals4,
+              /*submit_upload_before_copy=*/true);
+  verify_copy(kLiteRtTensorBufferTypeVulkanBufferPacked, kTensorType, vals4,
+              /*submit_upload_before_copy=*/false);
+
+  constexpr int32_t kTexDims[] = {1, 2, 2, 4};
+  const LiteRtRankedTensorType tex_type = {kLiteRtElementTypeFloat32,
+                                           litert::BuildLayout(kTexDims)};
+  std::vector<float> vals16(16);
+  for (int i = 0; i < 16; ++i) {
+    vals16[i] = static_cast<float>(i + 1) * 0.5f;
+  }
+  // Copy texture immediately after an unsubmitted LiteRtUnlockVulkanMemory
+  // upload on src.
+  verify_copy(kLiteRtTensorBufferTypeVulkanTexture, tex_type, vals16,
+              /*submit_upload_before_copy=*/false);
+  verify_copy(kLiteRtTensorBufferTypeVulkanTextureFp16, tex_type, vals16,
+              /*submit_upload_before_copy=*/false);
+  verify_copy(kLiteRtTensorBufferTypeVulkanImageBuffer, tex_type, vals16,
+              /*submit_upload_before_copy=*/false);
+  verify_copy(kLiteRtTensorBufferTypeVulkanImageBufferFp16, tex_type, vals16,
+              /*submit_upload_before_copy=*/false);
+
+  // Strided tensors must be rejected as Unsupported.
+  LiteRtRankedTensorType strided_type = kTensorType;
+  strided_type.layout.has_strides = true;
+  strided_type.layout.strides[0] = 1;
+  ScopedVulkanMem strided_src;
+  ScopedVulkanMem strided_dst;
+  ASSERT_EQ(LiteRtCreateVulkanMemory(
+                vk_env.get(), /*queue_id=*/nullptr, &strided_type,
+                kLiteRtTensorBufferTypeVulkanBuffer, sizeof(kTensorData),
+                sizeof(kTensorData), &strided_src.ptr),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateVulkanMemory(
+                vk_env.get(), /*queue_id=*/nullptr, &strided_type,
+                kLiteRtTensorBufferTypeVulkanBuffer, sizeof(kTensorData),
+                sizeof(kTensorData), &strided_dst.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyVulkanMemory(strided_dst.ptr, strided_src.ptr),
+            kLiteRtStatusErrorUnsupported);
+
+  // Buffer-type mismatch returns Unsupported.
+  ScopedVulkanMem buf_mem;
+  ScopedVulkanMem packed_mem;
+  ASSERT_EQ(LiteRtCreateVulkanMemory(
+                vk_env.get(), /*queue_id=*/nullptr, &kTensorType,
+                kLiteRtTensorBufferTypeVulkanBuffer, sizeof(kTensorData),
+                sizeof(kTensorData), &buf_mem.ptr),
+            kLiteRtStatusOk);
+  ASSERT_EQ(LiteRtCreateVulkanMemory(
+                vk_env.get(), /*queue_id=*/nullptr, &kTensorType,
+                kLiteRtTensorBufferTypeVulkanBufferPacked, sizeof(kTensorData),
+                sizeof(kTensorData), &packed_mem.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyVulkanMemory(packed_mem.ptr, buf_mem.ptr),
+            kLiteRtStatusErrorUnsupported);
+
+  // Element-type mismatch on equal-byte packed buffers returns InvalidArgument.
+  LiteRtRankedTensorType int32_type = kTensorType;
+  int32_type.element_type = kLiteRtElementTypeInt32;
+  ScopedVulkanMem i32_packed;
+  ASSERT_EQ(LiteRtCreateVulkanMemory(
+                vk_env.get(), /*queue_id=*/nullptr, &int32_type,
+                kLiteRtTensorBufferTypeVulkanBufferPacked, sizeof(kTensorData),
+                sizeof(kTensorData), &i32_packed.ptr),
+            kLiteRtStatusOk);
+  EXPECT_EQ(LiteRtCopyVulkanMemory(i32_packed.ptr, packed_mem.ptr),
+            kLiteRtStatusErrorInvalidArgument);
+
+  // Cross-SharedVulkanEnv copy returns Unsupported.
+  std::unique_ptr<litert::ml_drift::SharedVulkanEnv> other_vk_env =
+      litert::ml_drift::SharedVulkanEnv::Create();
+  ASSERT_NE(other_vk_env, nullptr);
+  {
+    ScopedVulkanMem other_buf;
+    ASSERT_EQ(LiteRtCreateVulkanMemory(
+                  other_vk_env.get(), /*queue_id=*/nullptr, &kTensorType,
+                  kLiteRtTensorBufferTypeVulkanBuffer, sizeof(kTensorData),
+                  sizeof(kTensorData), &other_buf.ptr),
+              kLiteRtStatusOk);
+    EXPECT_EQ(LiteRtCopyVulkanMemory(other_buf.ptr, buf_mem.ptr),
+              kLiteRtStatusErrorUnsupported);
+  }
 }
 #endif  // LITERT_HAS_VULKAN_SUPPORT
 #endif  // LITERT_CUSTOM_TENSOR_BUFFER_TEST
