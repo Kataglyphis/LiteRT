@@ -18,7 +18,7 @@ serialized via **TOML**.
     doesn't require compiling a standalone schema.
 -   **Lightweight Parser**: Instead of compiling a heavy third-party dependency
     into the core library, LiteRT utilizes its own minimal customized TOML
-    parser (`litert/core/litert_toml_parser.cc`).
+    parser (`litert/c/internal/litert_toml_parser.cc`).
 -   **Data Types**: TOML supports all the necessary LiteRT field types natively:
     booleans, integers, strings, arrays, and even pointers (serialized
     dynamically as integers).
