@@ -258,6 +258,68 @@ litert_test(
     }) + gtest_main_no_heapcheck_deps(),
 )
 
+# End-to-end host compilation tests: each test compiles one model with one set
+# of Qualcomm options and checks the context binary and the files the compiler
+# wrote. Add tests to CompilerTestCases() in the source file.
+litert_test(
+    name = "qnn_compiler_presubmit_test",
+    size = "large",
+    srcs = ["qnn_compiler_presubmit_test.cc"],
+    data = [
+        "//litert/test:tflite_test_data",
+        # copybara:uncomment_begin(google-only)
+        # "//litert/vendors/qualcomm/google/example_op_package:libQnnExampleOpPackage.so",
+        # "@qairt//:qnn_lpai_x86_64_host_libs",
+        # copybara:uncomment_end
+    ],
+    env = {
+        # copybara:uncomment_begin(google-only)
+        # "LITERT_QNN_EXAMPLE_OP_PACKAGE": "$(rootpath //litert/vendors/qualcomm/google/example_op_package:libQnnExampleOpPackage.so)",
+        # "LITERT_QNN_LPAI_HOST_LIBS": "$(rootpaths //third_party/qairt/google:qnn_lpai_x86_64_host_libs)",
+        # copybara:uncomment_end
+    },
+    linkstatic = True,
+    no_main = True,
+    tags = [
+        "noasan",
+        "nomsan",
+        "nosan",
+        "notsan",
+    ],
+    target_compatible_with = select({
+        "//litert:linux_x86_64": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    ungrte = True,
+    use_sys_malloc = True,
+    deps = [
+        ":qnn_compiler_plugin",  # buildcleaner: keep
+        "//litert/c:litert_common",
+        "//litert/c/internal:litert_compiler_context",
+        "//litert/cc:litert_environment",
+        "//litert/cc:litert_options",
+        "//litert/cc/options:litert_qualcomm_options",
+        "//litert/test:load_test_model",
+        "//litert/test:matchers",
+        "//litert/vendors/c:litert_compiler_plugin",
+        "//litert/vendors/c:litert_compiler_plugin_api",
+        "//litert/vendors/cc:litert_compiler_plugin",
+        "//litert/vendors/qualcomm:qnn_manager",
+        "//litert/vendors/qualcomm/core:common",
+        "@com_google_absl//absl/cleanup",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@qairt//:qnn_lib_headers",
+    ] + select({
+        "//litert:linux_x86_64": [
+            # copybara:uncomment_begin(google-only)
+            # "@qairt//:linux_deps",
+            # copybara:uncomment_end
+        ],
+        "//conditions:default": [],
+    }) + gtest_main_no_heapcheck_deps(),
+)
+
 litert_device_exec(
     name = "qnn_compiler_plugin_device_test",
     backend_id = "qualcomm",
